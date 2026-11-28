@@ -28,3 +28,23 @@ class InMemoryStore:
             next_state = replace(state, **data)
             self._states[circuit_id] = next_state
             return next_state
+
+    async def mutate_state(
+        self,
+        circuit_id: str,
+        mutator: Any,
+    ) -> CircuitState:
+        """Atomically read, compute, and commit one state transition."""
+        async with self._lock:
+            state = self._states.get(circuit_id, CircuitState(circuit_id=circuit_id))
+            result = mutator(state)
+            if result is None:
+                return state
+            if isinstance(result, CircuitState):
+                next_state = replace(result, circuit_id=circuit_id, version=state.version + 1)
+            else:
+                data = dict(result)
+                data["version"] = state.version + 1
+                next_state = replace(state, **data)
+            self._states[circuit_id] = next_state
+            return next_state

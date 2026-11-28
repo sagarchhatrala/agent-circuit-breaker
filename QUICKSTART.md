@@ -1,4 +1,4 @@
-# Owner-mediated operations in v1.7.2
+﻿# Owner-mediated operations in v1.7.3
 
 For a real read/report, approved SQLite update and S3 artifact publication, follow
 [the owner-service quickstart](docs/OWNER_SERVICE.md). It includes actual route
@@ -106,6 +106,6 @@ Verdict: BLOCK
 
 ## Current Development Focus
 
-The current release is v1.7.2. See [security fixes and migration](docs/releases/v1.7.2.md)
+The current release is v1.7.3. See [v1.7.3 release notes](docs/releases/v1.7.3.md) and [security fixes and migration](docs/releases/v1.7.2.md)
 for stricter MCP argument handling, corrected SQL inspection, authenticated ledgers,
 and the repeatable local rehearsal.

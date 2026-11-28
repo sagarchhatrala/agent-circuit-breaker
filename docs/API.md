@@ -1,4 +1,4 @@
-# Owner operations API (v1.7.2)
+# Owner operations API (v1.7.3)
 
 The additive owner service and its typed tool schemas are documented in
 [OWNER_SERVICE.md](OWNER_SERVICE.md). Generic RuntimeGate integrations can use
@@ -120,6 +120,19 @@ Trajectory results include:
 
 Invalid action lists, invalid contracts, and invalid custom rule files fail closed with `verdict` set to `error`.
 
+## `evaluate_trajectory_incremental(actions, evaluator, contract=None, previous=None)` (v1.7.3)
+
+Incremental form of `evaluate_trajectory`. `evaluator` is called once per action
+in this package. Reuses prior per-action evaluations when `previous` (a prior
+result) has an exact `action_prefix` match; findings are recomputed against the
+current `contract`. Returns the same shape plus `incremental`
+(`{reused_evaluations, evaluated_actions}`) and `action_prefix`. See
+[WARRANTS_AND_MANIFESTS.md](WARRANTS_AND_MANIFESTS.md).
+
+```python
+from agent_circuit_breaker import evaluate_trajectory_incremental
+```
+
 ## `RuntimeGate`
 
 `RuntimeGate` is the minimal stateful runtime API for trusted agent harnesses.
@@ -165,6 +178,9 @@ Runtime decisions include:
 - `recovery`: stop/recovery recommendation for denied proposals.
 
 Additional run-contract fields:
+
+- `warrant` (v1.7.3): signed bounded `AgentWarrant` document; verified at `create_run` when `RuntimeGate(warrant_key=...)` or `warrant_key_resolver(...)` is configured; enforced on every proposal/start.
+- `parent_run_id`, `delegated_by` (v1.7.3): optional lineage metadata.
 
 - `max_actions`: maximum proposal count for the run.
 - `ttl_seconds`: local run expiration window.
@@ -527,6 +543,18 @@ summary = await benchmark_pipeline(
     lambda index: AgentContext(f"req-{index}", "agent", "shell", {"command": "git status"}),
 )
 ```
+
+### Just-in-time capability requests (v1.7.3)
+
+`await gate.request_capability(run_id, {...}) -> RuntimeCapabilityRequest`; `await gate.decide_capability_request(run_id, request_id, approver=..., approve=..., approver_token=..., expires_at=...)`. Approval uses `approver_tokens` / `allow_self_approval`. `RuntimeState.granted_capabilities`, `RuntimeState.blockers`, `RuntimeDecision.blockers`.
+
+### AgentWarrant (v1.7.3)
+
+`agent_circuit_breaker.AgentWarrant`, `WarrantBounds`, `WarrantError`, `verify_warrant`; `attenuate(...)`. HMAC-SHA256. See [WARRANTS_AND_MANIFESTS.md](WARRANTS_AND_MANIFESTS.md).
+
+### Execution manifests (v1.7.3)
+
+`agent_circuit_breaker.build_execution_manifest(state, key=..., key_id=..., ...)`, `verify_execution_manifest(manifest, key, ...)`, `ManifestError`. Offline, hash-chained, signed. CLI `warrant`/`manifest`.
 
 ## Stability
 

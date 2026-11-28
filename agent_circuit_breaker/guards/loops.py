@@ -21,9 +21,18 @@ class SequenceBreakerGuard:
 
     async def evaluate(self, context: AgentContext) -> GuardResult:
         sequence = _sequence_from_context(context)
-        state = await self.state_manager.record_sequence(context.state_key(), sequence)
+        key = context.state_key()
+        current = await self.state_manager.read_state(key)
+        if current.status == "open":
+            return GuardResult.deny(
+                self.guard_id,
+                "circuit is open; explicit reset required",
+                "HIGH",
+                {"opened_reason": current.opened_reason},
+            )
+        state = await self.state_manager.record_sequence(key, sequence)
         if state.repeated_sequence_count >= self.max_repeats:
-            await self.state_manager.open_circuit(context.state_key(), "repeated exact tool sequence")
+            await self.state_manager.open_circuit(key, "repeated exact tool sequence")
             return GuardResult.deny(
                 self.guard_id,
                 "repeated exact tool sequence",
@@ -73,15 +82,24 @@ class HaltingHeuristicGuard:
         self.window_seconds = window_seconds
 
     async def evaluate(self, context: AgentContext) -> GuardResult:
+        key = context.state_key()
+        current = await self.state_manager.read_state(key)
+        if current.status == "open":
+            return GuardResult.deny(
+                self.guard_id,
+                "circuit is open; explicit reset required",
+                "HIGH",
+                {"opened_reason": current.opened_reason},
+            )
         if bool(context.tool_args.get("progress")):
-            await self.state_manager.record_progress(context.state_key())
+            await self.state_manager.record_progress(key)
             return GuardResult.allow(self.guard_id, "progress signal recorded")
 
-        state = await self.state_manager.record_tool_call(context.state_key(), self.window_seconds)
+        state = await self.state_manager.record_tool_call(key, self.window_seconds)
         now = time.time()
         recent_progress = [ts for ts in state.progress_timestamps if now - ts <= self.window_seconds]
         if len(state.tool_call_timestamps) > self.max_tool_calls and not recent_progress:
-            await self.state_manager.open_circuit(context.state_key(), "tool-call volume exceeded without progress")
+            await self.state_manager.open_circuit(key, "tool-call volume exceeded without progress")
             return GuardResult.deny(
                 self.guard_id,
                 "tool-call volume exceeded without progress",

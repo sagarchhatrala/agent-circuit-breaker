@@ -1,6 +1,6 @@
 """Agent Circuit Breaker - Local-first safety runtime for AI agents."""
 
-__version__ = "1.7.2"
+__version__ = "1.7.3"
 __author__ = "Sagar Chhatrala"
 
 from .engine import Engine, Decision, Rule
@@ -61,6 +61,15 @@ __all__ = [
     "RuntimeState",
     "RuntimeToolCallResult",
     "RuntimeToolExecutor",
+    "RuntimeCapabilityRequest",
+    "AgentWarrant",
+    "WarrantBounds",
+    "WarrantError",
+    "verify_warrant",
+    "ManifestError",
+    "build_execution_manifest",
+    "verify_execution_manifest",
+    "evaluate_trajectory_incremental",
 ]
 
 
@@ -118,6 +127,7 @@ def __getattr__(name):
         "RuntimeState",
         "RuntimeToolCallResult",
         "RuntimeToolExecutor",
+        "RuntimeCapabilityRequest",
     }:
         from .runtime import (
             CapabilityGrant,
@@ -125,6 +135,7 @@ def __getattr__(name):
             RunContract,
             RuntimeAction,
             RuntimeApproval,
+            RuntimeCapabilityRequest,
             RuntimeDecision,
             RuntimeEvent,
             RuntimeExecutionResult,
@@ -167,6 +178,46 @@ def __getattr__(name):
             "RuntimeState": RuntimeState,
             "RuntimeToolCallResult": RuntimeToolCallResult,
             "RuntimeToolExecutor": RuntimeToolExecutor,
+            "RuntimeCapabilityRequest": RuntimeCapabilityRequest,
+        }
+        return exports[name]
+
+    if name in {
+        "AgentWarrant",
+        "WarrantBounds",
+        "WarrantError",
+        "verify_warrant",
+    }:
+        from .warrant import AgentWarrant, WarrantBounds, WarrantError, verify_warrant
+
+        exports = {
+            "AgentWarrant": AgentWarrant,
+            "WarrantBounds": WarrantBounds,
+            "WarrantError": WarrantError,
+            "verify_warrant": verify_warrant,
+        }
+        return exports[name]
+
+    if name == "evaluate_trajectory_incremental":
+        from .trajectory import evaluate_trajectory_incremental
+
+        return evaluate_trajectory_incremental
+
+    if name in {
+        "ManifestError",
+        "build_execution_manifest",
+        "verify_execution_manifest",
+    }:
+        from .manifest import (
+            ManifestError,
+            build_execution_manifest,
+            verify_execution_manifest,
+        )
+
+        exports = {
+            "ManifestError": ManifestError,
+            "build_execution_manifest": build_execution_manifest,
+            "verify_execution_manifest": verify_execution_manifest,
         }
         return exports[name]
 

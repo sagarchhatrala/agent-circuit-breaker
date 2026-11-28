@@ -18,14 +18,16 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import closing
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from agent_circuit_breaker.effects import amounts, budget_error, settlement, usage
 from agent_circuit_breaker.api import evaluate_action
-from agent_circuit_breaker.trajectory import evaluate_trajectory
+from agent_circuit_breaker.trajectory import evaluate_trajectory_incremental
+from agent_circuit_breaker.warrant import AgentWarrant, WarrantError
 
 
 Evaluator = Callable[[str], Dict[str, Any]]
@@ -151,6 +153,9 @@ class RunContract:
     allow_self_approval: bool = False
     reconciler_tokens: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
     effect_limits: Mapping[str, int] = field(default_factory=dict)
+    parent_run_id: Optional[str] = None
+    delegated_by: Optional[str] = None
+    warrant: Optional[Mapping[str, Any]] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         amounts(self.effect_limits, "effect_limits")
@@ -189,6 +194,9 @@ class RunContract:
             allow_self_approval=_optional_bool(value.get("allow_self_approval"), "allow_self_approval", False),
             reconciler_tokens=_reconciler_tokens(value.get("reconciler_tokens")),
             effect_limits=amounts(value.get("effect_limits", {}), "effect_limits"),
+            parent_run_id=_optional_string(value.get("parent_run_id"), "parent_run_id"),
+            delegated_by=_optional_string(value.get("delegated_by"), "delegated_by"),
+            warrant=_optional_mapping(value.get("warrant"), "warrant"),
         )
 
     def to_trajectory_contract(self) -> Dict[str, Any]:
@@ -229,6 +237,12 @@ class RunContract:
         )
         if self.effect_limits:
             summary["effect_limits"] = dict(self.effect_limits)
+        if self.parent_run_id is not None:
+            summary["parent_run_id"] = self.parent_run_id
+        if self.delegated_by is not None:
+            summary["delegated_by"] = self.delegated_by
+        if self.warrant is not None:
+            summary["warrant"] = _warrant_summary(self.warrant)
         return summary
 
     @property
@@ -247,6 +261,10 @@ class RunContract:
             "allow_self_approval": self.allow_self_approval,
             "reconciliation_authority": "token" if self.reconciler_tokens else "trusted_integration_metadata",
         }
+        if self.parent_run_id is not None:
+            payload["parent_run_id"] = self.parent_run_id
+        if self.delegated_by is not None:
+            payload["delegated_by"] = self.delegated_by
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -335,6 +353,7 @@ class RuntimeEvent:
     outcome: Optional[str] = None
     reason_code: Optional[str] = None
     approval_id: Optional[str] = None
+    request_id: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -352,6 +371,8 @@ class RuntimeState:
     version: int
     events: tuple[RuntimeEvent, ...] = ()
     last_reason: Optional[str] = None
+    blockers: tuple[str, ...] = ()
+    granted_capabilities: tuple[Mapping[str, Any], ...] = ()
 
     def action_records(self) -> list[Dict[str, Any]]:
         return [
@@ -385,6 +406,7 @@ class RuntimeDecision:
     recovery: Optional[Dict[str, Any]] = None
     reason_code: Optional[str] = None
     approval_id: Optional[str] = None
+    blockers: tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -420,6 +442,25 @@ class RuntimeApproval:
     sequence: int
     reason: str
     reason_code: str = "APPROVAL_GRANTED"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class RuntimeCapabilityRequest:
+    """A just-in-time capability request awaiting an approver decision."""
+
+    run_id: str
+    request_id: str
+    principal: str
+    action_types: tuple[str, ...]
+    target_resources: tuple[str, ...]
+    actors: tuple[str, ...]
+    reason: str
+    requested_at: float
+    expires_at: Optional[float] = None
+    status: str = "pending"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -473,6 +514,8 @@ class InMemoryRunStore:
             except KeyError as exc:
                 raise KeyError(f"runtime run not found: {run_id}") from exc
             next_state = updater(state)
+            contract = self.contract_for(run_id)
+            _validate_state_integrity(next_state, contract)
             self._states[run_id] = next_state
             return next_state
 
@@ -482,16 +525,7 @@ class InMemoryRunStore:
                 raise KeyError(f"runtime run not found: {run_id}")
             self._contracts[run_id] = contract
             state = self._states[run_id]
-            self._states[run_id] = RuntimeState(
-                run_id=state.run_id,
-                status=state.status,
-                contract=contract.public_summary(),
-                created_at=state.created_at,
-                expires_at=state.expires_at,
-                version=state.version,
-                events=state.events,
-                last_reason=state.last_reason,
-            )
+            self._states[run_id] = replace(state, contract=contract.public_summary())
 
     def contract_for(self, run_id: str) -> RunContract:
         try:
@@ -675,16 +709,7 @@ class SQLiteRunStore:
                     connection.rollback()
                     raise KeyError(f"runtime run not found: {run_id}")
                 state = _decode_state(state_row[0])
-                next_state = RuntimeState(
-                    run_id=state.run_id,
-                    status=state.status,
-                    contract=contract.public_summary(),
-                    created_at=state.created_at,
-                    expires_at=state.expires_at,
-                    version=state.version,
-                    events=state.events,
-                    last_reason=state.last_reason,
-                )
+                next_state = replace(state, contract=contract.public_summary())
                 _validate_state_integrity(next_state, contract)
                 connection.execute(
                     """
@@ -848,6 +873,44 @@ class SQLiteRunStore:
         if dangling_contract is not None:
             raise RuntimeIntegrityError(f"runtime contract has no run: {dangling_contract[0]}")
 
+class _TrajectoryEvaluationCache:
+    """Bounded per-run cache for incremental trajectory evaluation.
+
+    Prior action evaluations are immutable once a proposal is recorded, so they
+    can be reused safely. The cache is only an optimization: a prefix mismatch
+    falls back to a full evaluation.
+    """
+
+    def __init__(self, max_runs: int = 128) -> None:
+        if max_runs <= 0:
+            raise ValueError("max_runs must be positive")
+        self.max_runs = max_runs
+        self._results: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+
+    def evaluate(
+        self,
+        run_id: str,
+        actions: list[Dict[str, Any]],
+        evaluator: Evaluator,
+        contract: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        previous = self._results.get(run_id)
+        result = evaluate_trajectory_incremental(
+            actions,
+            evaluator,
+            contract=contract,
+            previous=previous,
+        )
+        self._results[run_id] = result
+        self._results.move_to_end(run_id)
+        while len(self._results) > self.max_runs:
+            self._results.popitem(last=False)
+        return result
+
+    def invalidate(self, run_id: str) -> None:
+        self._results.pop(run_id, None)
+
+
 class RuntimeGate:
     """Stateful pre-execution authorization gate."""
 
@@ -858,11 +921,64 @@ class RuntimeGate:
         evaluator: Evaluator | None = None,
         clock: Callable[[], float] = time.time,
         compact_trajectory_events: bool = False,
+        trajectory_cache_size: int = 128,
+        warrant_key: Optional[str | bytes] = None,
+        warrant_key_resolver: Optional[Callable[[Optional[str]], Optional[str | bytes]]] = None,
     ) -> None:
         self.compact_trajectory_events = compact_trajectory_events
         self.store = store or InMemoryRunStore()
         self.evaluator = evaluator or evaluate_action
         self.clock = clock
+        self._trajectory_cache = _TrajectoryEvaluationCache(trajectory_cache_size)
+        self.warrant_key = warrant_key
+        self.warrant_key_resolver = warrant_key_resolver
+
+    def _warrant_verification_key(self, key_id: Optional[str]) -> Optional[str | bytes]:
+        if self.warrant_key_resolver is not None:
+            resolved = self.warrant_key_resolver(key_id)
+            if resolved is not None:
+                return resolved
+        return self.warrant_key
+
+    def _verified_warrant_contract(
+        self,
+        contract: RunContract,
+        run_id: str,
+        now: float,
+    ) -> RunContract:
+        try:
+            warrant = AgentWarrant.from_mapping(contract.warrant or {})
+        except (TypeError, ValueError) as exc:
+            raise WarrantError(f"warrant is invalid: {exc}") from exc
+        signature = warrant.signature if isinstance(warrant.signature, Mapping) else {}
+        key = self._warrant_verification_key(signature.get("key_id"))
+        if key is None:
+            raise WarrantError("warrant verification key is not configured")
+        verification = warrant.verify(key, now=now)
+        if not verification.get("is_valid"):
+            errors = "; ".join(verification.get("errors") or ["warrant verification failed"])
+            raise WarrantError(errors)
+        if warrant.run_id != run_id:
+            raise WarrantError("warrant run_id does not match the run")
+        if (
+            warrant.policy_fingerprint is not None
+            and warrant.policy_fingerprint != contract.policy_fingerprint
+        ):
+            raise WarrantError("warrant policy fingerprint does not match the run contract")
+        return replace(contract, warrant=warrant.to_dict())
+
+    def _evaluate_trajectory(
+        self,
+        state: RuntimeState,
+        contract: RunContract,
+        actions: list[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        return self._trajectory_cache.evaluate(
+            state.run_id,
+            actions,
+            self.evaluator,
+            contract.to_trajectory_contract(),
+        )
 
     def _event_trajectory(self, trajectory: Dict[str, Any]) -> Dict[str, Any]:
         if not self.compact_trajectory_events:
@@ -883,8 +999,11 @@ class RuntimeGate:
         """Create a local runtime run."""
         parsed = contract if isinstance(contract, RunContract) else RunContract.from_mapping(contract)
         now = self.clock()
+        resolved_run_id = run_id or uuid.uuid4().hex
+        if parsed.warrant is not None:
+            parsed = self._verified_warrant_contract(parsed, resolved_run_id, now)
         state = RuntimeState(
-            run_id=run_id or uuid.uuid4().hex,
+            run_id=resolved_run_id,
             status="active",
             contract=parsed.public_summary(),
             created_at=now,
@@ -909,13 +1028,13 @@ class RuntimeGate:
             now = self.clock()
             precheck = _precheck_state(state, proposed, contract, now)
             if precheck is not None:
-                event, decision = precheck
+                event, decision, blockers = precheck
             else:
                 trajectory_actions = state.action_records() + [proposed.to_trajectory_record()]
-                trajectory = evaluate_trajectory(
+                trajectory = self._evaluate_trajectory(
+                    state,
+                    contract,
                     trajectory_actions,
-                    self.evaluator,
-                    contract=contract.to_trajectory_contract(),
                 )
                 authorized = trajectory.get("verdict") == "allow"
                 reason = _reason_from_trajectory(trajectory)
@@ -944,6 +1063,7 @@ class RuntimeGate:
                     reason_code=reason_code,
                 )
                 next_status = "active" if (authorized or approval_required) else "blocked"
+                blockers = () if (authorized or approval_required) else (str(reason_code),)
                 decision = RuntimeDecision(
                     run_id=state.run_id,
                     run_status=next_status,
@@ -959,18 +1079,17 @@ class RuntimeGate:
                     policy_fingerprint=contract.policy_fingerprint,
                     recovery=None if (authorized or approval_required) else _recovery_recommendation(state, event),
                     reason_code=reason_code,
+                    blockers=blockers,
                 )
 
             holder["decision"] = decision
-            return RuntimeState(
-                run_id=state.run_id,
+            return replace(
+                state,
                 status=decision.run_status,
-                contract=state.contract,
-                created_at=state.created_at,
-                expires_at=state.expires_at,
                 version=state.version + 1,
                 events=state.events + (event,),
                 last_reason=decision.reason,
+                blockers=blockers,
             )
 
         await self.store.update(run_id, update)
@@ -999,6 +1118,8 @@ class RuntimeGate:
             )
             if matching is None:
                 raise ValueError("outcome does not match an authorized action in this run")
+            if matching.authorization_id and _authorization_has_reconciliation(state, matching.authorization_id):
+                raise ValueError("execution attempt already has a terminal outcome")
             event = RuntimeEvent(
                 sequence=len(state.events),
                 event_type="outcome",
@@ -1018,15 +1139,13 @@ class RuntimeGate:
             metadata = dict(details or {})
             if metadata:
                 event = RuntimeEvent(**{**event.to_dict(), "trajectory": {"details": metadata}})
-            return RuntimeState(
-                run_id=state.run_id,
-                status=state.status,
-                contract=state.contract,
-                created_at=state.created_at,
-                expires_at=state.expires_at,
+            events = state.events + (event,)
+            blockers = _execution_blockers(events) or state.blockers
+            return replace(
+                state,
                 version=state.version + 1,
-                events=state.events + (event,),
-                last_reason=state.last_reason,
+                events=events,
+                blockers=blockers,
             )
 
         return await self.store.update(run_id, update)
@@ -1128,10 +1247,10 @@ class RuntimeGate:
             if approval_error is not None:
                 raise ValueError(approval_error[1])
             trajectory_actions = state.action_records() + [proposed.to_trajectory_record()]
-            trajectory = evaluate_trajectory(
+            trajectory = self._evaluate_trajectory(
+                state,
+                contract,
                 trajectory_actions,
-                self.evaluator,
-                contract=contract.to_trajectory_contract(),
             )
             if trajectory.get("verdict") != "allow":
                 raise ValueError(_reason_from_trajectory(trajectory))
@@ -1161,12 +1280,8 @@ class RuntimeGate:
                 sequence=event.sequence,
                 reason=reason,
             )
-            return RuntimeState(
-                run_id=state.run_id,
-                status=state.status,
-                contract=state.contract,
-                created_at=state.created_at,
-                expires_at=state.expires_at,
+            return replace(
+                state,
                 version=state.version + 1,
                 events=state.events + (event,),
                 last_reason=reason,
@@ -1189,6 +1304,13 @@ class RuntimeGate:
             raise ValueError("approval revocation reason must be a non-empty string")
 
         def update(state: RuntimeState) -> RuntimeState:
+            approval = _approval_event(state, approval_id)
+            if approval is None:
+                raise ValueError("approval is unknown")
+            if _approval_consumed(state, approval_id):
+                raise ValueError("approval has already been consumed")
+            if _approval_revoked(state, approval_id):
+                return state
             event = RuntimeEvent(
                 sequence=len(state.events),
                 event_type="approval_revocation",
@@ -1204,18 +1326,288 @@ class RuntimeGate:
                 reason_code="APPROVAL_REVOKED",
                 approval_id=approval_id,
             )
-            return RuntimeState(
-                run_id=state.run_id,
-                status=state.status,
-                contract=state.contract,
-                created_at=state.created_at,
-                expires_at=state.expires_at,
+            return replace(
+                state,
                 version=state.version + 1,
                 events=state.events + (event,),
                 last_reason=reason,
             )
 
         return await self.store.update(run_id, update)
+
+    async def request_capability(
+        self,
+        run_id: str,
+        request: Mapping[str, Any],
+    ) -> RuntimeCapabilityRequest:
+        """Request a capability that was not granted when the run was created.
+
+        The request is only a proposal. It grants no authority until a trusted
+        approver decides it through :meth:`decide_capability_request`.
+        """
+        if not isinstance(request, Mapping):
+            raise ValueError("capability request must be an object")
+        principal = request.get("principal")
+        if not isinstance(principal, str) or not principal:
+            raise ValueError("capability request principal must be a non-empty string")
+        reason = request.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("capability request reason must be a non-empty string")
+        capability_id = request.get("capability_id") or request.get("id")
+        if capability_id is not None and (not isinstance(capability_id, str) or not capability_id):
+            raise ValueError("capability request capability_id must be a non-empty string")
+        action_types = tuple(_string_list(request.get("action_types"), "action_types"))
+        target_resources = tuple(_string_list(request.get("target_resources"), "target_resources"))
+        actors = tuple(_string_list(request.get("actors"), "actors"))
+        expires_at = request.get("expires_at")
+        if expires_at is not None:
+            if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+                raise ValueError("capability request expires_at must be a number")
+            expires_at = float(expires_at)
+        request_id = request.get("request_id") or _new_request_id()
+        if not isinstance(request_id, str) or not request_id:
+            raise ValueError("capability request request_id must be a non-empty string")
+        holder: Dict[str, RuntimeCapabilityRequest] = {}
+
+        def update(state: RuntimeState) -> RuntimeState:
+            contract = self.store.contract_for(state.run_id)
+            now = self.clock()
+            if state.status in {"cancelled", "expired"}:
+                raise ValueError(f"run is {state.status}")
+            if state.status == "suspended":
+                raise ValueError("run is suspended")
+            if contract.warrant is not None:
+                try:
+                    warrant = AgentWarrant.from_mapping(contract.warrant)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("warrant is invalid") from exc
+                if now >= warrant.expires_at:
+                    raise ValueError("warrant expired")
+                scope_error = warrant.bounds.permits_scope(
+                    action_types=action_types,
+                    target_resources=target_resources,
+                    actors=actors,
+                    capability_id=capability_id,
+                )
+                if scope_error is not None:
+                    raise ValueError(scope_error[1])
+            if any(
+                event.event_type == "capability_request" and event.request_id == request_id
+                for event in state.events
+            ):
+                raise ValueError("capability request_id already exists")
+            event = RuntimeEvent(
+                sequence=len(state.events),
+                event_type="capability_request",
+                action=None,
+                verdict="pending_approval",
+                decision="PENDING_APPROVAL",
+                authorized=False,
+                reason=reason,
+                action_fingerprint=None,
+                timestamp=now,
+                policy_fingerprint=contract.policy_fingerprint,
+                trajectory={
+                    "details": {
+                        "principal": principal,
+                        "capability_id": capability_id,
+                        "action_types": list(action_types),
+                        "target_resources": list(target_resources),
+                        "actors": list(actors),
+                        "expires_at": expires_at,
+                        "reason": reason,
+                    }
+                },
+                reason_code="CAPABILITY_REQUESTED",
+                request_id=request_id,
+            )
+            holder["request"] = RuntimeCapabilityRequest(
+                run_id=state.run_id,
+                request_id=request_id,
+                principal=principal,
+                action_types=action_types,
+                target_resources=target_resources,
+                actors=actors,
+                reason=reason,
+                requested_at=now,
+                expires_at=expires_at,
+            )
+            return replace(
+                state,
+                version=state.version + 1,
+                events=state.events + (event,),
+                last_reason=reason,
+            )
+
+        await self.store.update(run_id, update)
+        return holder["request"]
+
+    async def decide_capability_request(
+        self,
+        run_id: str,
+        request_id: str,
+        *,
+        approver: str,
+        approve: bool = True,
+        approver_token: Optional[str] = None,
+        reason: Optional[str] = None,
+        expires_at: Optional[float] = None,
+    ) -> RuntimeCapabilityRequest:
+        """Approve or deny a pending JIT capability request."""
+        if not isinstance(request_id, str) or not request_id:
+            raise ValueError("request_id must be a non-empty string")
+        if not isinstance(approver, str) or not approver:
+            raise ValueError("approver must be a non-empty string")
+        if expires_at is not None and (
+            isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))
+        ):
+            raise ValueError("capability expires_at must be a number")
+        holder: Dict[str, RuntimeCapabilityRequest] = {}
+
+        def update(state: RuntimeState) -> RuntimeState:
+            contract = self.store.contract_for(state.run_id)
+            now = self.clock()
+            request_event = next(
+                (
+                    event
+                    for event in state.events
+                    if event.event_type == "capability_request" and event.request_id == request_id
+                ),
+                None,
+            )
+            if request_event is None:
+                raise ValueError("capability request is unknown")
+            if any(
+                event.event_type in {"capability_grant", "capability_denial"}
+                and event.request_id == request_id
+                for event in state.events
+            ):
+                raise ValueError("capability request has already been decided")
+            details = (request_event.trajectory or {}).get("details", {})
+            if not isinstance(details, Mapping):
+                raise ValueError("capability request is malformed")
+            principal = str(details.get("principal") or "")
+            if not contract.allow_self_approval and principal == approver:
+                raise ValueError("principal cannot approve its own capability request")
+            authority_error = _approver_token_error(contract, approver, approver_token)
+            if authority_error is not None:
+                raise ValueError(authority_error[1])
+            requested_expiry = details.get("expires_at")
+            decision_reason = reason or (
+                "capability request approved" if approve else "capability request denied"
+            )
+            request = RuntimeCapabilityRequest(
+                run_id=state.run_id,
+                request_id=request_id,
+                principal=principal,
+                action_types=tuple(details.get("action_types") or ()),
+                target_resources=tuple(details.get("target_resources") or ()),
+                actors=tuple(details.get("actors") or ()),
+                reason=str(details.get("reason") or ""),
+                requested_at=request_event.timestamp,
+                expires_at=requested_expiry,
+                status="granted" if approve else "denied",
+            )
+            next_state = state
+            if approve:
+                capability_id = details.get("capability_id") or f"cap_{request_id}"
+                existing = {
+                    item.get("id")
+                    for item in state.granted_capabilities
+                    if isinstance(item, Mapping)
+                }
+                existing.update(capability.capability_id for capability in contract.capabilities)
+                if capability_id in existing:
+                    raise ValueError("capability_id already exists")
+                if contract.warrant is not None:
+                    try:
+                        warrant = AgentWarrant.from_mapping(contract.warrant)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("warrant is invalid") from exc
+                    if now >= warrant.expires_at:
+                        raise ValueError("warrant expired")
+                    scope_error = warrant.bounds.permits_scope(
+                        action_types=request.action_types,
+                        target_resources=request.target_resources,
+                        actors=request.actors,
+                        capability_id=capability_id,
+                    )
+                    if scope_error is not None:
+                        raise ValueError(scope_error[1])
+                grant_expiry = min(
+                    value for value in (request.expires_at, expires_at) if value is not None
+                ) if (request.expires_at is not None or expires_at is not None) else None
+                if contract.warrant is not None:
+                    try:
+                        warrant_expiry = AgentWarrant.from_mapping(contract.warrant).expires_at
+                    except (TypeError, ValueError):
+                        warrant_expiry = None
+                    if warrant_expiry is not None and (
+                        grant_expiry is None or grant_expiry > warrant_expiry
+                    ):
+                        grant_expiry = warrant_expiry
+                grant = {
+                    "id": capability_id,
+                    "principal": principal,
+                    "action_types": list(request.action_types),
+                    "target_resources": list(request.target_resources),
+                    "actors": list(request.actors),
+                    "expires_at": grant_expiry,
+                }
+                event = RuntimeEvent(
+                    sequence=len(state.events),
+                    event_type="capability_grant",
+                    action=None,
+                    verdict="allow",
+                    decision="ALLOW",
+                    authorized=True,
+                    reason=decision_reason,
+                    action_fingerprint=None,
+                    timestamp=now,
+                    policy_fingerprint=contract.policy_fingerprint,
+                    trajectory={
+                        "details": {
+                            "approver": approver,
+                            "capability": grant,
+                        }
+                    },
+                    reason_code="CAPABILITY_GRANTED",
+                    request_id=request_id,
+                )
+                next_state = replace(
+                    state,
+                    version=state.version + 1,
+                    events=state.events + (event,),
+                    granted_capabilities=state.granted_capabilities + (grant,),
+                    last_reason=decision_reason,
+                )
+            else:
+                event = RuntimeEvent(
+                    sequence=len(state.events),
+                    event_type="capability_denial",
+                    action=None,
+                    verdict="block",
+                    decision="BLOCK",
+                    authorized=False,
+                    reason=decision_reason,
+                    action_fingerprint=None,
+                    timestamp=now,
+                    policy_fingerprint=contract.policy_fingerprint,
+                    trajectory={"details": {"approver": approver}},
+                    reason_code="CAPABILITY_DENIED",
+                    request_id=request_id,
+                )
+                next_state = replace(
+                    state,
+                    version=state.version + 1,
+                    events=state.events + (event,),
+                    last_reason=decision_reason,
+                )
+            holder["request"] = request
+            return next_state
+
+        await self.store.update(run_id, update)
+        return holder["request"]
 
     async def reconcile_execution(
         self,
@@ -1253,7 +1645,7 @@ class RuntimeGate:
                 raise ValueError("execution attempt was not started")
             if started.action_fingerprint != action_fingerprint:
                 raise ValueError("reconciliation action fingerprint does not match execution attempt")
-            if _authorization_has_reconciliation(state, authorization_id):
+            if _authorization_has_known_terminal_outcome(state, authorization_id):
                 raise ValueError("execution attempt already has a terminal outcome")
             if evidence and "effects" in evidence:
                 from agent_circuit_breaker.effects import EffectResult
@@ -1263,6 +1655,7 @@ class RuntimeGate:
                 "evidence": dict(evidence or {}),
                 "idempotency_key": idempotency_key,
             }
+            known = outcome != "unknown_execution_status"
             event = RuntimeEvent(
                 sequence=len(state.events),
                 event_type="reconciliation",
@@ -1270,7 +1663,11 @@ class RuntimeGate:
                 verdict=started.verdict,
                 decision="RECONCILED",
                 authorized=True,
-                reason="execution outcome reconciled from trusted evidence",
+                reason=(
+                    "execution outcome reconciled from trusted evidence"
+                    if known
+                    else "execution outcome remains unknown after reconciliation"
+                ),
                 action_fingerprint=started.action_fingerprint,
                 timestamp=self.clock(),
                 authorization_id=authorization_id,
@@ -1280,21 +1677,28 @@ class RuntimeGate:
                 reason_code="EXECUTION_RECONCILED",
                 approval_id=started.approval_id,
             )
+            events = state.events + (event,)
+            execution_blockers = _execution_blockers(events)
+            blockers = _replace_execution_blockers(state.blockers, execution_blockers)
             next_status = state.status
-            if state.status == "blocked" and state.last_reason in {
-                "run has unresolved execution",
-                "run has uncertain execution status",
-            }:
-                next_status = "active"
-            return RuntimeState(
-                run_id=state.run_id,
+            if state.status in {"active", "blocked"}:
+                if execution_blockers:
+                    next_status = "blocked"
+                elif state.status == "blocked" and _has_execution_blocker(state.blockers):
+                    next_status = "active"
+            if execution_blockers:
+                next_reason = "run has uncertain execution status" if "EXECUTION_OUTCOME_UNKNOWN" in execution_blockers else "run has unresolved execution"
+            elif next_status == "active" and state.status == "blocked":
+                next_reason = event.reason
+            else:
+                next_reason = state.last_reason or event.reason
+            return replace(
+                state,
                 status=next_status,
-                contract=state.contract,
-                created_at=state.created_at,
-                expires_at=state.expires_at,
                 version=state.version + 1,
-                events=state.events + (event,),
-                last_reason=event.reason,
+                events=events,
+                last_reason=next_reason,
+                blockers=blockers,
             )
 
         return await self.store.update(run_id, update)
@@ -1378,11 +1782,34 @@ class RuntimeGate:
             if _has_uncertain_execution(state) or _has_unresolved_execution(state):
                 raise ValueError("run has unresolved execution")
             # Authentication already happened at proposal time. Recheck the
-            # time-sensitive capability at the atomic start transition too.
+            # time-sensitive capability and warrant at the atomic start
+            # transition too.
             capability_id = (matching.action or {}).get("capability_id")
-            grant = next((item for item in contract.capabilities if item.capability_id == capability_id), None)
+            grants = {
+                item.capability_id: item for item in contract.capabilities
+            }
+            for item in state.granted_capabilities:
+                try:
+                    capability = CapabilityGrant.from_mapping(item)
+                except ValueError:
+                    continue
+                grants.setdefault(capability.capability_id, capability)
+            grant = grants.get(capability_id)
             if grant is not None and grant.expires_at is not None and now >= grant.expires_at:
                 raise ValueError("capability expired")
+            if contract.warrant is not None:
+                try:
+                    warrant = AgentWarrant.from_mapping(contract.warrant)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("warrant is invalid") from exc
+                if now >= warrant.expires_at:
+                    raise ValueError("warrant expired")
+                warrant_error = warrant.bounds.validate_action(
+                    matching.action or {},
+                    action_count=len(state.action_records()),
+                )
+                if warrant_error is not None:
+                    raise ValueError(warrant_error[1])
             effect_error = budget_error(state, matching.action or {}, contract.effect_limits)
             if effect_error:
                 raise ValueError(effect_error)
@@ -1401,15 +1828,10 @@ class RuntimeGate:
                 reason_code="EXECUTION_STARTED",
             )
             holder["event"] = event
-            return RuntimeState(
-                run_id=state.run_id,
-                status=state.status,
-                contract=state.contract,
-                created_at=state.created_at,
-                expires_at=state.expires_at,
+            return replace(
+                state,
                 version=state.version + 1,
                 events=state.events + (event,),
-                last_reason=state.last_reason,
             )
 
         await self.store.update(run_id, update)
@@ -1432,10 +1854,10 @@ class RuntimeGate:
             if not _approval_required(action, contract):
                 raise ValueError("approval is not required for this action")
             trajectory_actions = state.action_records() + [action.to_trajectory_record()]
-            trajectory = evaluate_trajectory(
+            trajectory = self._evaluate_trajectory(
+                state,
+                contract,
                 trajectory_actions,
-                self.evaluator,
-                contract=contract.to_trajectory_contract(),
             )
             if trajectory.get("verdict") != "allow":
                 raise ValueError(_reason_from_trajectory(trajectory))
@@ -1495,15 +1917,10 @@ class RuntimeGate:
                 approval_id=approval.approval_id,
             )
             holder["event"] = started_event
-            return RuntimeState(
-                run_id=state.run_id,
-                status=state.status,
-                contract=state.contract,
-                created_at=state.created_at,
-                expires_at=state.expires_at,
+            return replace(
+                state,
                 version=state.version + 3,
                 events=state.events + (consume_event, proposal_event, started_event),
-                last_reason=state.last_reason,
             )
 
         await self.store.update(run_id, update)
@@ -1521,6 +1938,12 @@ class RuntimeGate:
             raise ValueError("suspension reason must be a non-empty string")
 
         def update(state: RuntimeState) -> RuntimeState:
+            if state.status in {"cancelled", "expired"}:
+                raise ValueError(f"run is {state.status}")
+            if state.status == "suspended":
+                raise ValueError("run is already suspended")
+            if state.status not in {"active", "blocked"}:
+                raise ValueError(f"run is {state.status}")
             event = RuntimeEvent(
                 sequence=len(state.events),
                 event_type="suspension",
@@ -1535,12 +1958,9 @@ class RuntimeGate:
                 trajectory={"details": dict(evidence or {})} if evidence else None,
                 reason_code="RUN_SUSPENDED",
             )
-            return RuntimeState(
-                run_id=state.run_id,
+            return replace(
+                state,
                 status="suspended",
-                contract=state.contract,
-                created_at=state.created_at,
-                expires_at=state.expires_at,
                 version=state.version + 1,
                 events=state.events + (event,),
                 last_reason=reason,
@@ -1581,12 +2001,9 @@ class RuntimeGate:
                 trajectory={"details": dict(evidence or {})} if evidence else None,
                 reason_code="RUN_RESUMED",
             )
-            return RuntimeState(
-                run_id=state.run_id,
+            return replace(
+                state,
                 status="active",
-                contract=state.contract,
-                created_at=state.created_at,
-                expires_at=state.expires_at,
                 version=state.version + 1,
                 events=state.events + (event,),
                 last_reason=reason,
@@ -1628,12 +2045,8 @@ class RuntimeGate:
                 trajectory={"details": dict(evidence or {})} if evidence else None,
                 reason_code="AUTHORIZATION_REVOKED",
             )
-            return RuntimeState(
-                run_id=state.run_id,
-                status=state.status,
-                contract=state.contract,
-                created_at=state.created_at,
-                expires_at=state.expires_at,
+            return replace(
+                state,
                 version=state.version + 1,
                 events=state.events + (event,),
                 last_reason=reason,
@@ -1642,8 +2055,15 @@ class RuntimeGate:
         return await self.store.update(run_id, update)
 
     async def cancel_run(self, run_id: str, reason: str = "cancelled by caller") -> RuntimeState:
-        """Cancel a run locally."""
+        """Cancel a run locally. Cancellation is terminal."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("cancellation reason must be a non-empty string")
+
         def update(state: RuntimeState) -> RuntimeState:
+            if state.status == "cancelled":
+                return state
+            if state.status == "expired":
+                return state
             event = RuntimeEvent(
                 sequence=len(state.events),
                 event_type="cancel",
@@ -1657,15 +2077,13 @@ class RuntimeGate:
                 policy_fingerprint=state.contract.get("policy_fingerprint"),
                 reason_code="RUN_CANCELLED",
             )
-            return RuntimeState(
-                run_id=state.run_id,
+            return replace(
+                state,
                 status="cancelled",
-                contract=state.contract,
-                created_at=state.created_at,
-                expires_at=state.expires_at,
                 version=state.version + 1,
                 events=state.events + (event,),
                 last_reason=reason,
+                blockers=("RUN_CANCELLED",),
             )
 
         return await self.store.update(run_id, update)
@@ -1818,47 +2236,75 @@ def _precheck_state(
     action: RuntimeAction,
     contract: RunContract,
     now: float,
-) -> Optional[tuple[RuntimeEvent, RuntimeDecision]]:
+) -> Optional[tuple[RuntimeEvent, RuntimeDecision, tuple[str, ...]]]:
     reason = None
     reason_code = None
     status = state.status
     verdict = "block"
     decision = "BLOCK"
+    blockers: tuple[str, ...] = ()
 
     if state.status != "active":
-        reason = f"run is {state.status}"
-        reason_code = "RUN_NOT_ACTIVE"
+        if state.blockers:
+            blockers = state.blockers
+            reason_code = blockers[0]
+            if _has_execution_blocker(blockers):
+                reason = _blocker_reason(reason_code) or state.last_reason or f"run is {state.status}"
+            else:
+                reason = f"run is {state.status}"
+        else:
+            reason = f"run is {state.status}"
+            reason_code = "RUN_NOT_ACTIVE"
+            blockers = (reason_code,)
     elif state.expires_at is not None and now >= state.expires_at:
         reason = "run expired"
         reason_code = "RUN_EXPIRED"
         status = "expired"
+        blockers = (reason_code,)
     elif contract.max_actions is not None and len(state.action_records()) >= contract.max_actions:
         reason = "run exceeded max_actions"
         reason_code = "RUN_ACTION_LIMIT_EXCEEDED"
         status = "blocked"
+        blockers = (reason_code,)
     elif _has_uncertain_execution(state):
         reason = "run has uncertain execution status"
         reason_code = "EXECUTION_OUTCOME_UNKNOWN"
         status = "blocked"
+        blockers = ("EXECUTION_OUTCOME_UNKNOWN",)
     elif _has_unresolved_execution(state):
         reason = "run has unresolved execution"
         reason_code = "EXECUTION_UNRESOLVED"
         status = "blocked"
+        blockers = ("EXECUTION_UNRESOLVED",)
     elif not _actor_token_valid(action, contract):
         reason = "actor token is missing or invalid"
         reason_code = "ACTOR_TOKEN_INVALID"
         status = "blocked"
+        blockers = (reason_code,)
     else:
-        authority_error = _authority_error(action, contract, now)
-        if authority_error is not None:
-            reason_code, reason = authority_error
+        warrant_error = _warrant_action_error(
+            action,
+            contract,
+            now,
+            action_count=len(state.action_records()),
+        )
+        if warrant_error is not None:
+            reason_code, reason = warrant_error
             status = "blocked"
+            blockers = (reason_code,)
+        else:
+            authority_error = _authority_error(action, contract, now, state.granted_capabilities)
+            if authority_error is not None:
+                reason_code, reason = authority_error
+                status = "blocked"
+                blockers = (reason_code,)
 
     if reason is None:
         reason = budget_error(state, action.to_trajectory_record(), contract.effect_limits)
         if reason:
             reason_code = "EFFECT_BUDGET_EXCEEDED"
             status = "blocked"
+            blockers = (reason_code,)
 
     if reason is None:
         return None
@@ -1893,8 +2339,9 @@ def _precheck_state(
         policy_fingerprint=contract.policy_fingerprint,
         recovery=_recovery_recommendation(state, event),
         reason_code=reason_code,
+        blockers=blockers,
     )
-    return event, runtime_decision
+    return event, runtime_decision, blockers
 
 
 def _new_authorization_id() -> str:
@@ -1903,6 +2350,10 @@ def _new_authorization_id() -> str:
 
 def _new_approval_id() -> str:
     return secrets.token_urlsafe(32)
+
+
+def _new_request_id() -> str:
+    return secrets.token_urlsafe(18)
 
 
 def _matching_open_authorization(
@@ -2036,30 +2487,102 @@ def _authorization_has_reconciliation(state: RuntimeState, authorization_id: str
     )
 
 
+_KNOWN_EXECUTION_OUTCOMES = {"executed", "failed", "skipped"}
+_UNKNOWN_EXECUTION_OUTCOME = "unknown_execution_status"
+_EXECUTION_BLOCKERS = ("EXECUTION_OUTCOME_UNKNOWN", "EXECUTION_UNRESOLVED")
+
+
+def _last_terminal_events(events: tuple[RuntimeEvent, ...]) -> Dict[str, RuntimeEvent]:
+    terminal: Dict[str, RuntimeEvent] = {}
+    for event in events:
+        if event.event_type in {"outcome", "reconciliation"} and event.authorization_id:
+            terminal[event.authorization_id] = event
+    return terminal
+
+
+def _last_outcome_for(state: RuntimeState, authorization_id: str) -> Optional[str]:
+    for event in reversed(state.events):
+        if event.event_type == "outcome" and event.authorization_id == authorization_id:
+            return event.outcome
+    return None
+
+
+def _authorization_has_known_terminal_outcome(state: RuntimeState, authorization_id: str) -> bool:
+    terminal = _last_terminal_events(state.events).get(authorization_id)
+    return terminal is not None and terminal.outcome in _KNOWN_EXECUTION_OUTCOMES
+
+
 def _has_unresolved_execution(state: RuntimeState) -> bool:
     started = {
         event.authorization_id
         for event in state.events
         if event.event_type == "started" and event.authorization_id
     }
-    completed = {
-        event.authorization_id
-        for event in state.events
-        if event.event_type in {"outcome", "reconciliation"} and event.authorization_id
-    }
-    return bool(started - completed)
+    terminal = _last_terminal_events(state.events)
+    return any(authorization_id not in terminal for authorization_id in started)
 
 
 def _has_uncertain_execution(state: RuntimeState) -> bool:
-    reconciled = {
-        event.authorization_id
-        for event in state.events
-        if event.event_type == "reconciliation" and event.authorization_id
-    }
     return any(
-        event.event_type == "outcome"
-        and event.outcome == "unknown_execution_status"
-        and event.authorization_id not in reconciled
+        event.outcome == _UNKNOWN_EXECUTION_OUTCOME
+        for event in _last_terminal_events(state.events).values()
+    )
+
+
+def _execution_blockers(events: tuple[RuntimeEvent, ...]) -> tuple[str, ...]:
+    started = {
+        event.authorization_id
+        for event in events
+        if event.event_type == "started" and event.authorization_id
+    }
+    terminal = _last_terminal_events(events)
+    if any(event.outcome == _UNKNOWN_EXECUTION_OUTCOME for event in terminal.values()):
+        return ("EXECUTION_OUTCOME_UNKNOWN",)
+    if any(authorization_id not in terminal for authorization_id in started):
+        return ("EXECUTION_UNRESOLVED",)
+    return ()
+
+
+def _has_execution_blocker(blockers: tuple[str, ...]) -> bool:
+    return any(blocker in _EXECUTION_BLOCKERS for blocker in blockers)
+
+
+def _replace_execution_blockers(
+    existing: tuple[str, ...],
+    execution_blockers: tuple[str, ...],
+) -> tuple[str, ...]:
+    preserved = tuple(blocker for blocker in existing if blocker not in _EXECUTION_BLOCKERS)
+    return preserved + execution_blockers
+
+
+def _blocker_reason(reason_code: str) -> Optional[str]:
+    return {
+        "EXECUTION_OUTCOME_UNKNOWN": "run has uncertain execution status",
+        "EXECUTION_UNRESOLVED": "run has unresolved execution",
+        "RUN_CANCELLED": "run is cancelled",
+        "RUN_EXPIRED": "run expired",
+        "RUN_ACTION_LIMIT_EXCEEDED": "run exceeded max_actions",
+        "EFFECT_BUDGET_EXCEEDED": "effect budget exceeded",
+    }.get(reason_code)
+
+
+def _approval_event(state: RuntimeState, approval_id: str) -> Optional[RuntimeEvent]:
+    for event in reversed(state.events):
+        if event.event_type == "approval" and event.approval_id == approval_id:
+            return event
+    return None
+
+
+def _approval_consumed(state: RuntimeState, approval_id: str) -> bool:
+    return any(
+        event.event_type == "approval_consumed" and event.approval_id == approval_id
+        for event in state.events
+    )
+
+
+def _approval_revoked(state: RuntimeState, approval_id: str) -> bool:
+    return any(
+        event.event_type == "approval_revocation" and event.approval_id == approval_id
         for event in state.events
     )
 
@@ -2077,7 +2600,12 @@ def _actor_token_valid(action: RuntimeAction, contract: RunContract) -> bool:
     return hmac.compare_digest(expected, action.actor_token)
 
 
-def _authority_error(action: RuntimeAction, contract: RunContract, now: float) -> Optional[tuple[str, str]]:
+def _authority_error(
+    action: RuntimeAction,
+    contract: RunContract,
+    now: float,
+    granted_capabilities: Iterable[Mapping[str, Any]] = (),
+) -> Optional[tuple[str, str]]:
     if contract.principal_tokens:
         if not action.principal:
             return "PRINCIPAL_MISSING", "principal is required"
@@ -2087,17 +2615,23 @@ def _authority_error(action: RuntimeAction, contract: RunContract, now: float) -
         if not hmac.compare_digest(expected, action.principal_token):
             return "PRINCIPAL_TOKEN_INVALID", "principal token is missing or invalid"
 
-    if not contract.capabilities:
+    grants: Dict[str, CapabilityGrant] = {
+        capability.capability_id: capability for capability in contract.capabilities
+    }
+    for item in granted_capabilities:
+        try:
+            capability = CapabilityGrant.from_mapping(item)
+        except ValueError:
+            continue
+        grants.setdefault(capability.capability_id, capability)
+    if not grants:
         return None
     if not action.capability_id:
         return "CAPABILITY_MISSING", "capability is required"
     if not action.principal:
         return "PRINCIPAL_MISSING", "principal is required for capability validation"
 
-    grant = next(
-        (capability for capability in contract.capabilities if capability.capability_id == action.capability_id),
-        None,
-    )
+    grant = grants.get(action.capability_id)
     if grant is None:
         return "CAPABILITY_UNKNOWN", "capability is unknown"
     if grant.principal != action.principal:
@@ -2122,6 +2656,34 @@ def _target_matches(scope: str, target: str) -> bool:
     return target == scope
 
 
+def _warrant_action_error(
+    action: RuntimeAction,
+    contract: RunContract,
+    now: float,
+    *,
+    action_count: int,
+) -> Optional[tuple[str, str]]:
+    if contract.warrant is None:
+        return None
+    try:
+        warrant = AgentWarrant.from_mapping(contract.warrant)
+    except (TypeError, ValueError):
+        return "WARRANT_INVALID", "warrant is invalid"
+    if now >= warrant.expires_at:
+        return "WARRANT_EXPIRED", "warrant expired"
+    if (
+        warrant.policy_fingerprint is not None
+        and warrant.policy_fingerprint != contract.policy_fingerprint
+    ):
+        return "WARRANT_POLICY_MISMATCH", "warrant policy fingerprint does not match run contract"
+    if warrant.principal != action.principal:
+        return "WARRANT_PRINCIPAL_MISMATCH", "action principal does not match warrant"
+    return warrant.bounds.validate_action(
+        action.to_trajectory_record(),
+        action_count=action_count,
+    )
+
+
 def _approval_required(action: RuntimeAction, contract: RunContract) -> bool:
     if contract.approval_required_action_types and action.action_type in contract.approval_required_action_types:
         return True
@@ -2138,6 +2700,21 @@ def _approval_authority_error(
 ) -> Optional[tuple[str, str]]:
     if not contract.allow_self_approval and action.principal and action.principal == approver:
         return "APPROVAL_SELF_DENIED", "principal cannot approve its own action"
+    if not contract.approver_tokens:
+        return None
+    expected = contract.approver_tokens.get(approver)
+    if expected is None or approver_token is None:
+        return "APPROVER_TOKEN_INVALID", "approver token is missing or invalid"
+    if not hmac.compare_digest(expected, approver_token):
+        return "APPROVER_TOKEN_INVALID", "approver token is missing or invalid"
+    return None
+
+
+def _approver_token_error(
+    contract: RunContract,
+    approver: str,
+    approver_token: Optional[str],
+) -> Optional[tuple[str, str]]:
     if not contract.approver_tokens:
         return None
     expected = contract.approver_tokens.get(approver)
@@ -2248,6 +2825,30 @@ def _optional_string(value: Any, field: str) -> Optional[str]:
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a string")
     return value
+
+
+def _optional_mapping(value: Any, field: str) -> Optional[Mapping[str, Any]]:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field} must be an object")
+    return _json_data(dict(value))
+
+
+def _fingerprint_mapping(value: Mapping[str, Any]) -> str:
+    encoded = json.dumps(_json_data(dict(value)), sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _warrant_summary(warrant: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": warrant.get("warrant_id") or warrant.get("id"),
+        "fingerprint": _fingerprint_mapping(warrant),
+        "run_id": warrant.get("run_id"),
+        "principal": warrant.get("principal"),
+        "expires_at": warrant.get("expires_at"),
+        "bounds": warrant.get("bounds"),
+    }
 
 
 def _string_list(value: Any, field: str) -> list[str]:
@@ -2462,11 +3063,26 @@ def _validate_state_integrity(state: RuntimeState, contract: RunContract) -> Non
     seen_authorizations: set[str] = set()
     started_authorizations: set[str] = set()
     completed_authorizations: set[str] = set()
-    reconciled_authorizations: set[str] = set()
+    reconciled_authorizations: Dict[str, str] = {}
     approvals: set[str] = set()
     consumed_approvals: set[str] = set()
     revoked_approvals: set[str] = set()
+    capability_requests: set[str] = set()
+    decided_capability_requests: set[str] = set()
+    cancelled = False
     last_timestamp: Optional[float] = None
+
+    if not isinstance(state.blockers, tuple) or not all(isinstance(item, str) and item for item in state.blockers):
+        raise RuntimeIntegrityError("runtime state blockers are invalid")
+    if not isinstance(state.granted_capabilities, tuple):
+        raise RuntimeIntegrityError("runtime state granted capabilities are invalid")
+    for capability in state.granted_capabilities:
+        if not isinstance(capability, Mapping):
+            raise RuntimeIntegrityError("runtime granted capability is invalid")
+        if not isinstance(capability.get("id"), str) or not capability.get("id"):
+            raise RuntimeIntegrityError("runtime granted capability is missing an id")
+        if not isinstance(capability.get("principal"), str) or not capability.get("principal"):
+            raise RuntimeIntegrityError("runtime granted capability is missing a principal")
 
     for index, event in enumerate(state.events):
         if event.sequence != index:
@@ -2506,6 +3122,8 @@ def _validate_state_integrity(state: RuntimeState, contract: RunContract) -> Non
                 raise RuntimeIntegrityError("outcome references unknown authorization")
             if event.authorization_id in completed_authorizations:
                 raise RuntimeIntegrityError("duplicate outcome for authorization")
+            if event.authorization_id in reconciled_authorizations:
+                raise RuntimeIntegrityError("outcome follows a reconciliation for authorization")
             if event.outcome not in {"executed", "failed", "skipped", "unknown_execution_status"}:
                 raise RuntimeIntegrityError("outcome event has invalid outcome")
             completed_authorizations.add(event.authorization_id)
@@ -2515,12 +3133,18 @@ def _validate_state_integrity(state: RuntimeState, contract: RunContract) -> Non
             if event.authorization_id not in started_authorizations:
                 raise RuntimeIntegrityError("reconciliation references execution that was not started")
             if event.authorization_id in reconciled_authorizations:
-                raise RuntimeIntegrityError("duplicate reconciliation for authorization")
+                if reconciled_authorizations[event.authorization_id] in _KNOWN_EXECUTION_OUTCOMES:
+                    raise RuntimeIntegrityError("duplicate terminal reconciliation for authorization")
+            if event.authorization_id in completed_authorizations:
+                # An unknown outcome is provisional and may be resolved by a
+                # later trusted reconciliation. A known outcome is terminal.
+                if _last_outcome_for(state, event.authorization_id) in _KNOWN_EXECUTION_OUTCOMES:
+                    raise RuntimeIntegrityError("reconciliation follows a known terminal outcome")
             if event.outcome not in {"executed", "failed", "skipped", "unknown_execution_status"}:
                 raise RuntimeIntegrityError("reconciliation event has invalid outcome")
             if not isinstance((event.trajectory or {}).get("details", {}), Mapping):
                 raise RuntimeIntegrityError("reconciliation evidence is invalid")
-            reconciled_authorizations.add(event.authorization_id)
+            reconciled_authorizations[event.authorization_id] = event.outcome
         elif event.event_type == "approval":
             if not event.approval_id:
                 raise RuntimeIntegrityError("approval event missing approval_id")
@@ -2537,7 +3161,25 @@ def _validate_state_integrity(state: RuntimeState, contract: RunContract) -> Non
             if not event.approval_id:
                 raise RuntimeIntegrityError("approval revocation missing approval_id")
             revoked_approvals.add(event.approval_id)
+        elif event.event_type == "capability_request":
+            if not event.request_id:
+                raise RuntimeIntegrityError("capability request missing request_id")
+            if event.request_id in capability_requests:
+                raise RuntimeIntegrityError("duplicate capability request_id")
+            capability_requests.add(event.request_id)
+        elif event.event_type in {"capability_grant", "capability_denial"}:
+            if not event.request_id or event.request_id not in capability_requests:
+                raise RuntimeIntegrityError("capability decision references unknown request")
+            if event.request_id in decided_capability_requests:
+                raise RuntimeIntegrityError("duplicate capability decision")
+            decided_capability_requests.add(event.request_id)
         elif event.event_type in {"suspension", "resume", "revocation", "cancel"}:
+            if event.event_type == "cancel":
+                if cancelled:
+                    raise RuntimeIntegrityError("duplicate cancellation event")
+                cancelled = True
+            elif cancelled:
+                raise RuntimeIntegrityError("run lifecycle event follows cancellation")
             continue
         else:
             raise RuntimeIntegrityError(f"unknown runtime event type: {event.event_type}")
@@ -2566,6 +3208,8 @@ def _decode_state(payload: str) -> RuntimeState:
             version=int(data["version"]),
             events=events,
             last_reason=data.get("last_reason"),
+            blockers=tuple(data.get("blockers") or ()),
+            granted_capabilities=tuple(data.get("granted_capabilities") or ()),
         )
     except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
         raise RuntimeInvalidRecordError(f"invalid runtime state record: {exc}") from exc
@@ -2615,6 +3259,9 @@ def _decode_contract(payload: str) -> RunContract:
             allow_self_approval=bool(data.get("allow_self_approval", False)),
             reconciler_tokens=dict(data.get("reconciler_tokens") or {}),
             effect_limits=amounts(data.get("effect_limits", {}), "effect_limits"),
+            parent_run_id=data.get("parent_run_id"),
+            delegated_by=data.get("delegated_by"),
+            warrant=data.get("warrant"),
         )
     except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
         raise RuntimeInvalidRecordError(f"invalid runtime contract record: {exc}") from exc

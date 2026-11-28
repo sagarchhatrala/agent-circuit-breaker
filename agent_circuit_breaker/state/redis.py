@@ -45,6 +45,39 @@ redis.call("SET", key, encoded)
 return encoded
 """
 
+    _TRANSITION_IF_VERSION_SCRIPT = """
+local key = KEYS[1]
+local circuit_id = ARGV[1]
+local expected = tonumber(ARGV[2])
+local updates = cjson.decode(ARGV[3])
+local payload = redis.call("GET", key)
+local state
+if payload then
+  state = cjson.decode(payload)
+else
+  state = {
+    circuit_id = circuit_id,
+    status = "closed",
+    failure_count = 0,
+    version = 0,
+    repeated_sequence_count = 0,
+    metadata = {},
+    tool_call_timestamps = {},
+    progress_timestamps = {}
+  }
+end
+if (state["version"] or 0) ~= expected then
+  return nil
+end
+for name, value in pairs(updates) do
+  state[name] = value
+end
+state["version"] = (state["version"] or 0) + 1
+local encoded = cjson.encode(state)
+redis.call("SET", key, encoded)
+return encoded
+"""
+
     def __init__(self, url: str = "redis://localhost:6379/0", *, client: Any | None = None, key_prefix: str = "acb") -> None:
         self.key_prefix = key_prefix.rstrip(":")
         if client is not None:
@@ -70,6 +103,37 @@ return encoded
         if isinstance(payload, bytes):
             payload = payload.decode("utf-8")
         return _decode(payload)
+
+    async def mutate_state(self, circuit_id: str, mutator: Any) -> CircuitState:
+        """Atomically apply a Python mutator using optimistic version checks."""
+        for _ in range(32):
+            state = await self.read_state(circuit_id)
+            result = mutator(state)
+            if result is None:
+                return state
+            if isinstance(result, CircuitState):
+                updates = {
+                    key: value
+                    for key, value in asdict(result).items()
+                    if key not in {"circuit_id", "version"}
+                }
+            else:
+                updates = dict(result)
+            encoded_updates = json.dumps(_json_ready(updates), sort_keys=True)
+            payload = await self.client.eval(
+                self._TRANSITION_IF_VERSION_SCRIPT,
+                1,
+                self._key(circuit_id),
+                circuit_id,
+                str(state.version),
+                encoded_updates,
+            )
+            if payload is None:
+                continue
+            if isinstance(payload, bytes):
+                payload = payload.decode("utf-8")
+            return _decode(payload)
+        raise RuntimeError("redis state mutation conflicted too many times")
 
     def _key(self, circuit_id: str) -> str:
         return f"{self.key_prefix}:state:{circuit_id}"
