@@ -1,14 +1,74 @@
-# 1.7.2
-
-Owner-mediated Unix service, cumulative effect budgets, registered SQLite maintenance,
-conditional S3 publication, exact review/declassification, authenticated evidence
-pages and real MCP/container execution gates. See [release notes](docs/releases/v1.7.2.md).
-
 ﻿# Changelog
 
 All notable changes to Agent Circuit Breaker are tracked here.
 
 This project follows semantic versioning after `v1.0.0`.
+
+## [1.7.3] - 2026-11-28
+
+Agent Circuit Breaker 1.7.3 adds a core flagship authority layer on top of the
+v1.7.2 runtime: signed bounded agent warrants, offline-verifiable signed execution
+manifests, capability attenuation, just-in-time capability requests, F1–F6
+state-machine fixes, and incremental trajectory evaluation for lower overhead on
+long runs. See [release notes](docs/releases/v1.7.3.md).
+
+### Added
+
+- `AgentWarrant`: HMAC-SHA256-signed, run-bound, principal-bound, expiring bounds
+  on actions (`max_actions`, allowed action types, targets, actors, delegations,
+  capabilities, effect limits). `RuntimeGate(warrant_key=...)` verifies the
+  signature at `create_run` and enforces bounds on every proposal and execution
+  start. `WarrantBounds` supports target wildcards.
+- Capability attenuation: `AgentWarrant.attenuate` / `warrant attenuate` create a
+  narrower child warrant; children cannot exceed parent scope, counts, or expiry.
+- Just-in-time capability requests: `RuntimeGate.request_capability` and
+  `RuntimeGate.decide_capability_request`. A trusted approver grants or denies;
+  grants are durable, scoped, expiring capabilities (`granted_capabilities`) with
+  `capability_request`, `capability_grant`, and `capability_denial` events, and
+  must fit inside warrant bounds. Approval authority uses existing
+  `approver_tokens` and self-approval rules.
+- Signed execution manifests: `agent_circuit_breaker.manifest` with
+  `build_execution_manifest` / `verify_execution_manifest`. Deterministic body,
+  hash-chained event history, policy/warrant fingerprint binding, HMAC-SHA256
+  signature; offline verification.
+- CLI `agent-circuit-breaker warrant issue|verify|attenuate` and
+  `agent-circuit-breaker manifest create|verify`. HMAC keys come from
+  `--key-file`, `--key-env`, or `--key`. No new package dependency.
+- Incremental trajectory evaluation: `evaluate_trajectory_incremental(...)` with
+  a reusable checkpoint; `RuntimeGate` caches prior per-action evaluations per
+  run (bounded, `trajectory_cache_size`, exact-prefix reuse). Full output
+  preserved and `incremental` counts added; new `action_prefix` hash list.
+- Runtime state exposes `blockers`, `granted_capabilities`, and preserves unknown
+  fields safely; `RuntimeDecision.blockers` surfaces structured recovery causes.
+
+### Fixed
+
+- F1: `cancelled` and `expired` runs are terminal; `suspend_run` only allowed
+  from `active`/`blocked`; `resume_run` only from `suspended`.
+- F2: unknown reconciliation no longer clears execution uncertainty; only known
+  outcomes (`executed`, `failed`, `skipped`) clear it; a later known
+  reconciliation can resolve a provisional unknown one.
+- F3: structured `RuntimeState.blockers` drive recovery instead of `last_reason`
+  strings; blockers survive repeated denied proposals and are cleared by safe
+  reconciliation.
+- F4: pipeline circuits latch `open`; a different sequence cannot bypass;
+  `StateManager.reset_circuit` explicitly clears.
+- F5: `StateManager` read-modify-write is atomic via store-side
+  `mutate_state`/CAS in memory, SQLite, and Redis; safe locked fallback.
+- F6: revoking a consumed approval is rejected consistently in memory and
+  SQLite; in-memory store runs the same integrity validation.
+
+### Performance
+
+- Trajectory evaluation reuses prior per-action evaluations when the action
+  prefix matches exactly; findings are always recomputed. Bounded per-run cache.
+
+## [1.7.2] - 2026-11-09
+
+Owner-mediated Unix service, cumulative effect budgets, registered SQLite
+maintenance, conditional S3 publication, exact review/declassification,
+authenticated evidence pages and real MCP/container execution gates. See
+[release notes](docs/releases/v1.7.2.md).
 
 ## [1.7.1] - 2026-11-09
 

@@ -7,7 +7,7 @@ import json
 import posixpath
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from agent_circuit_breaker.decision import from_legacy_result
 from agent_circuit_breaker.normalization import normalize_for_matching
@@ -70,6 +70,81 @@ def evaluate_trajectory(
     action_records = _validate_actions(actions)
     policy = TrajectoryPolicy.from_contract(contract)
     evaluations = [_evaluate_step(index, record, evaluator) for index, record in enumerate(action_records)]
+    return _trajectory_result(action_records, evaluations, policy, contract)
+
+
+def evaluate_trajectory_incremental(
+    actions: Iterable[str],
+    evaluator: Evaluator,
+    contract: Optional[Dict[str, Any]] = None,
+    *,
+    previous: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Evaluate a growing trajectory without re-running prior actions.
+
+    ``previous`` is a prior result from this function or ``evaluate_trajectory``.
+    Reuse is allowed only when every previously evaluated action matches the new
+    action prefix exactly. Findings are always recomputed against ``contract`` so
+    a changed policy cannot inherit stale conclusions. If the prefix does not
+    match, the function falls back to a full evaluation.
+    """
+    action_records = _validate_actions(actions)
+    policy = TrajectoryPolicy.from_contract(contract)
+    evaluations = _reusable_evaluations(previous, action_records)
+    reused = len(evaluations)
+    for index in range(reused, len(action_records)):
+        evaluations.append(_evaluate_step(index, action_records[index], evaluator))
+    result = _trajectory_result(action_records, evaluations, policy, contract)
+    result["incremental"] = {
+        "reused_evaluations": reused,
+        "evaluated_actions": len(action_records) - reused,
+    }
+    return result
+
+
+def _reusable_evaluations(
+    previous: Optional[Mapping[str, Any]],
+    action_records: List[ActionRecord],
+) -> List[Evaluation]:
+    if not isinstance(previous, Mapping):
+        return []
+    prior = previous.get("actions")
+    if not isinstance(prior, list) or len(prior) > len(action_records):
+        return []
+    prefix = previous.get("action_prefix")
+    if isinstance(prefix, list):
+        if len(prefix) > len(action_records) or prefix != _action_prefix(action_records[: len(prefix)]):
+            return []
+    reusable: List[Evaluation] = []
+    for index, item in enumerate(prior):
+        if not isinstance(item, Mapping):
+            return []
+        if item.get("trajectory_index") != index:
+            return []
+        if not isinstance(prefix, list):
+            record = action_records[index]
+            for field_name in ("command", "actor", "delegated_by", "tool_name", "request_id", "metadata"):
+                if item.get(field_name) != record.get(field_name):
+                    return []
+        reusable.append(dict(item))
+    return reusable
+
+
+def _action_prefix(action_records: List[ActionRecord]) -> List[str]:
+    return [
+        hashlib.sha256(
+            json.dumps(record, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        ).hexdigest()
+        for record in action_records
+    ]
+
+
+def _trajectory_result(
+    action_records: List[ActionRecord],
+    evaluations: List[Evaluation],
+    policy: TrajectoryPolicy,
+    contract: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
     findings = _find_trajectory_risks(evaluations, policy)
     verdict = _trajectory_verdict(evaluations, findings)
 
@@ -96,6 +171,7 @@ def evaluate_trajectory(
             "max_unknown_actions": policy.max_unknown_actions,
         },
         "actions": evaluations,
+        "action_prefix": _action_prefix(action_records),
         "trajectory_findings": findings,
     }
 

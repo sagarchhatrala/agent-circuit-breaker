@@ -115,3 +115,23 @@ authorization. Races to approve, revoke, suspend, consume, or change policy must
 produce one explicit winner; losing paths must fail closed. After process death
 between start and outcome, the approval must not be reusable unless a trusted,
 resource-specific reconciliation process proves the side effect did not occur.
+
+## v1.7.3: Signed Warrants, Attenuation, And JIT Capabilities
+
+See [WARRANTS_AND_MANIFESTS.md](WARRANTS_AND_MANIFESTS.md). A `warrant` in the
+`RunContract` adds an outer, signed bound. `RuntimeGate(warrant_key=...)` or
+`warrant_key_resolver(key_id)` verifies HMAC-SHA256; symmetric key, not public
+non-repudiation. `warrant.run_id`, `warrant.principal`, expiry, policy
+fingerprint, and bounds are enforced; `warrant.*` reason codes. Private key
+material is never persisted.
+
+Capability attenuation (`AgentWarrant.attenuate`, `WarrantBounds.is_subset_of`)
+only narrows scope/count/expiry. JIT capability requests are proposals approved
+by a trusted approver using `approver_tokens`; granted capabilities are merged
+with contract capabilities for authorization and rechecked at execution start,
+and must fit warrant bounds. `granted_capabilities`, `capability_request`,
+`capability_grant`, `capability_denial`, `request_id` added.
+
+Execution manifests (`build_execution_manifest`, `verify_execution_manifest`)
+provide offline, hash-chained, HMAC-signed evidence of run policy, warrant,
+events, and blockers. Same symmetric-key caveat.

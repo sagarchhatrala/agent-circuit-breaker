@@ -224,3 +224,22 @@ consult [its guide](OWNER_SERVICE.md) for bounded SQLite and S3 support.
 New budgeted contracts require trusted effect declarations. Failed/uncertain starts
 retain reservations. Export is paginated; retain every page and check the state
 version for a consistent snapshot. Same-UID development mode is not containment.
+
+
+## v1.7.3 additions
+
+v1.7.3 is additive. Optional signed `warrant`, `parent_run_id`, `delegated_by`
+in run contracts; `warrant_key`/`warrant_key_resolver` on `RuntimeGate`;
+`AgentWarrant`, `WarrantBounds`, `WarrantError`, `verify_warrant`;
+`agent_circuit_breaker.manifest`; `RuntimeCapabilityRequest`;
+`request_capability`/`decide_capability_request`; `evaluate_trajectory_incremental`;
+`StateManager.reset_circuit`; store-side `mutate_state`. `RuntimeState` gains
+optional `blockers`, `granted_capabilities`; events gain optional `request_id`;
+`RuntimeDecision` gains `blockers`. F1–F6 corrections are behavioral fixes, not
+API removals. Unsigned/no-warrant runs and existing event output are unchanged.
+`runtime_runs.state_json` optional new fields decode safely on older rows.
+No third-party runtime dependency. HMAC keys are trusted-integration secrets.
+CLI `warrant`/`manifest` subcommands are additive. See
+[WARRANTS_AND_MANIFESTS.md](WARRANTS_AND_MANIFESTS.md) and
+[release notes](releases/v1.7.3.md). Deferred: PostgreSQL adapter, red-team
+fuzzer, benchmark corpus, native-host certification.

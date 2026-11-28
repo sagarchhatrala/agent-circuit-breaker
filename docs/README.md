@@ -1,7 +1,9 @@
-# v1.7.2 owner-mediated operations
+# v1.7.3 warrants, signed manifests, attenuation, JIT capabilities
 
 - [Start and verify a real owner workflow](OWNER_SERVICE.md)
 - [Linux container isolation recipe](../examples/owner/README.md)
+- [v1.7.3 release notes](releases/v1.7.3.md)
+- [Warrants, manifests, attenuation, JIT](WARRANTS_AND_MANIFESTS.md)
 - [Release notes and compatibility](releases/v1.7.2.md)
 - [Measured execution verification](validation/v1.7.2-results.md)
 

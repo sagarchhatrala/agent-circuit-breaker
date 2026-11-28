@@ -190,7 +190,9 @@ Invalid custom rule files fail closed with `verdict` set to `error`.
 - `summary`: counts for actions, allowed, blocked, unknown, pending approval, errors, and trajectory findings.
 - `contract`: normalized run contract.
 - `actions`: per-action evaluation results. Each action result preserves the normal check result fields and adds `trajectory_index` and canonical decision evidence. When callers submit structured actions, action metadata such as `actor`, `delegated_by`, `tool_name`, and `request_id` is preserved.
+- `action_prefix` (v1.7.3): list of SHA-256 hashes over canonical action records; a checkpoint for incremental evaluation.
 - `trajectory_findings`: sequence-level findings.
+- `incremental` (v1.7.3, `evaluate_trajectory_incremental`): `{reused_evaluations, evaluated_actions}`. Prior `actions` are reused only for an exact `action_prefix` match; findings are recomputed. Full `actions` output is unchanged.
 - `error`: present when trajectory parsing or validation fails.
 - `audit`: present when CLI audit logging is requested.
 - `ledger`: present when trajectory ledger logging is requested.

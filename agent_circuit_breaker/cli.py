@@ -4,6 +4,7 @@ import sys
 import json
 import argparse
 import os
+import time
 from typing import Dict, Any, List, Optional
 from pathlib import Path
 
@@ -1617,6 +1618,219 @@ Exit Codes:
         print(help_text)
 
 
+def _signing_key(args: argparse.Namespace) -> str | bytes:
+    if getattr(args, "key_env", None):
+        value = os.environ.get(args.key_env)
+        if not value:
+            raise ValueError(f"environment variable {args.key_env} is not set")
+        return value
+    if getattr(args, "key_file", None):
+        path = Path(args.key_file)
+        value = path.read_text(encoding="utf-8").strip()
+        if not value:
+            raise ValueError("key file is empty")
+        return value
+    if getattr(args, "key", None):
+        return args.key
+    raise ValueError("provide --key-file, --key-env, or --key")
+
+
+def _read_json_file(path: str) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def _write_json(path: Optional[str], payload: Any) -> None:
+    encoded = json.dumps(payload, indent=2, sort_keys=True)
+    if path:
+        Path(path).write_text(encoded + "\n", encoding="utf-8")
+    print(encoded)
+
+
+def _warrant_bounds_from_args(args: argparse.Namespace) -> dict:
+    bounds: Dict[str, Any] = {}
+    if getattr(args, "max_actions", None) is not None:
+        bounds["max_actions"] = args.max_actions
+    if getattr(args, "action_types", None):
+        bounds["allowed_action_types"] = list(args.action_types)
+    if getattr(args, "targets", None):
+        bounds["allowed_targets"] = list(args.targets)
+    if getattr(args, "actors", None):
+        bounds["allowed_actors"] = list(args.actors)
+    if getattr(args, "delegations", None):
+        parsed = []
+        for item in args.delegations:
+            source, separator, target = item.partition(":")
+            if not separator or not source or not target:
+                raise ValueError("--delegation must use FROM:TO")
+            parsed.append({"from": source, "to": target})
+        bounds["allowed_delegations"] = parsed
+    if getattr(args, "capabilities", None):
+        bounds["allowed_capabilities"] = list(args.capabilities)
+    if getattr(args, "effect_limits", None):
+        limits = {}
+        for item in args.effect_limits:
+            metric, separator, raw = item.partition("=")
+            if not separator or not metric or not raw:
+                raise ValueError("--effect-limit must use METRIC=VALUE")
+            limits[metric] = int(raw)
+        bounds["effect_limits"] = limits
+    return bounds
+
+
+def warrant_main(argv: Optional[List[str]] = None) -> int:
+    """Issue, verify, or attenuate signed agent warrants."""
+    from agent_circuit_breaker.warrant import AgentWarrant, WarrantBounds
+
+    parser = argparse.ArgumentParser(prog="agent-circuit-breaker warrant")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    def add_key_arguments(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument("--key-file", help="File containing the HMAC key")
+        subparser.add_argument("--key-env", help="Environment variable containing the HMAC key")
+        subparser.add_argument("--key", help="HMAC key (prefer --key-file or --key-env)")
+        subparser.add_argument("--key-id", help="Key identifier recorded in the signature")
+
+    def add_bounds_arguments(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument("--max-actions", type=int)
+        subparser.add_argument("--action-type", dest="action_types", action="append")
+        subparser.add_argument("--target", dest="targets", action="append")
+        subparser.add_argument("--actor", dest="actors", action="append")
+        subparser.add_argument("--delegation", dest="delegations", action="append")
+        subparser.add_argument("--capability", dest="capabilities", action="append")
+        subparser.add_argument("--effect-limit", dest="effect_limits", action="append")
+
+    issue = subparsers.add_parser("issue", help="Issue a signed warrant")
+    issue.add_argument("--run-id", required=True)
+    issue.add_argument("--principal", required=True)
+    issue.add_argument("--ttl", type=float)
+    issue.add_argument("--expires-at", type=float)
+    issue.add_argument("--policy-fingerprint")
+    issue.add_argument("--parent-warrant-id")
+    issue.add_argument("--warrant-id")
+    issue.add_argument("--out")
+    add_key_arguments(issue)
+    add_bounds_arguments(issue)
+
+    verify = subparsers.add_parser("verify", help="Verify a warrant offline")
+    verify.add_argument("warrant_file")
+    verify.add_argument("--at", type=float, help="Verification time (Unix seconds)")
+    verify.add_argument("--allow-unsigned", action="store_true")
+    add_key_arguments(verify)
+
+    attenuate = subparsers.add_parser("attenuate", help="Create a narrower child warrant")
+    attenuate.add_argument("warrant_file")
+    attenuate.add_argument("--run-id")
+    attenuate.add_argument("--ttl", type=float)
+    attenuate.add_argument("--expires-at", type=float)
+    attenuate.add_argument("--warrant-id")
+    attenuate.add_argument("--out")
+    add_key_arguments(attenuate)
+    add_bounds_arguments(attenuate)
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "issue":
+            if args.ttl is None and args.expires_at is None:
+                raise ValueError("provide --ttl or --expires-at")
+            warrant = AgentWarrant.issue(
+                run_id=args.run_id,
+                principal=args.principal,
+                ttl_seconds=args.ttl,
+                expires_at=args.expires_at,
+                bounds=WarrantBounds.from_mapping(_warrant_bounds_from_args(args)),
+                policy_fingerprint=args.policy_fingerprint,
+                parent_warrant_id=args.parent_warrant_id,
+                warrant_id=args.warrant_id,
+            ).sign(_signing_key(args), key_id=args.key_id)
+            _write_json(args.out, warrant.to_dict())
+            return 0
+        if args.command == "verify":
+            key = None if args.allow_unsigned else _signing_key(args)
+            warrant = AgentWarrant.from_mapping(_read_json_file(args.warrant_file))
+            result = warrant.verify(
+                key if key is not None else b"",
+                now=args.at,
+                require_signature=not args.allow_unsigned,
+            )
+            _write_json(None, result)
+            return 0 if result.get("is_valid") else 1
+        if args.command == "attenuate":
+            parent = AgentWarrant.from_mapping(_read_json_file(args.warrant_file))
+            bounds = _warrant_bounds_from_args(args)
+            child_expires = args.expires_at
+            if args.ttl is not None:
+                if child_expires is not None:
+                    raise ValueError("provide only one of --ttl or --expires-at")
+                child_expires = time.time() + args.ttl
+            child = parent.attenuate(
+                run_id=args.run_id,
+                bounds=WarrantBounds.from_mapping(bounds) if bounds else None,
+                expires_at=child_expires,
+                warrant_id=args.warrant_id,
+            ).sign(_signing_key(args), key_id=args.key_id)
+            _write_json(args.out, child.to_dict())
+            return 0
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": str(exc)}, sort_keys=True))
+        return 1
+    return 2
+
+
+def manifest_main(argv: Optional[List[str]] = None) -> int:
+    """Create or verify signed execution manifests."""
+    from agent_circuit_breaker.manifest import (
+        build_execution_manifest,
+        verify_execution_manifest,
+    )
+
+    parser = argparse.ArgumentParser(prog="agent-circuit-breaker manifest")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    def add_key_arguments(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument("--key-file", help="File containing the HMAC key")
+        subparser.add_argument("--key-env", help="Environment variable containing the HMAC key")
+        subparser.add_argument("--key", help="HMAC key (prefer --key-file or --key-env)")
+        subparser.add_argument("--key-id", help="Key identifier recorded in the signature")
+
+    create = subparsers.add_parser("create", help="Create a signed manifest from runtime state JSON")
+    create.add_argument("--state", required=True, help="Path to RuntimeState JSON")
+    create.add_argument("--manifest-id")
+    create.add_argument("--issued-at", type=float)
+    create.add_argument("--out")
+    add_key_arguments(create)
+
+    verify = subparsers.add_parser("verify", help="Verify a manifest offline")
+    verify.add_argument("manifest_file")
+    verify.add_argument("--allow-unsigned", action="store_true")
+    add_key_arguments(verify)
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "create":
+            manifest = build_execution_manifest(
+                _read_json_file(args.state),
+                key=_signing_key(args),
+                key_id=args.key_id,
+                issued_at=args.issued_at,
+                manifest_id=args.manifest_id,
+            )
+            _write_json(args.out, manifest)
+            return 0
+        if args.command == "verify":
+            key = None if args.allow_unsigned else _signing_key(args)
+            result = verify_execution_manifest(
+                _read_json_file(args.manifest_file),
+                key,
+                require_signature=not args.allow_unsigned,
+            )
+            _write_json(None, result)
+            return 0 if result.get("is_valid") else 1
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"error": str(exc)}, sort_keys=True))
+        return 1
+    return 2
+
+
 def main() -> int:
     """
     Main entry point for CLI.
@@ -1625,6 +1839,10 @@ def main() -> int:
         Exit code
     """
     # Keep optional integration/demo modules off the evaluator import path.
+    if len(sys.argv) > 1 and sys.argv[1] in {"warrant", "manifest"}:
+        if sys.argv[1] == "warrant":
+            return warrant_main(sys.argv[2:])
+        return manifest_main(sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "owner":
         from agent_circuit_breaker.owner import main as owner_main
         return owner_main(sys.argv[2:])

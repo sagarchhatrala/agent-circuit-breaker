@@ -15,7 +15,7 @@ it ended. The core is local-first and uses Python's standard library.
 Python 3.11+. The typed local workflow executor requires POSIX (Linux/macOS).
 
 ```bash
-python -m pip install agent-circuit-breaker==1.7.2
+python -m pip install agent-circuit-breaker==1.7.3
 agent-circuit-breaker demo
 ```
 
@@ -29,6 +29,24 @@ agent-circuit-breaker demo --doctor
 agent-circuit-breaker demo --replay --output /tmp/acb-replay.json
 python -m agent_circuit_breaker.responses_example
 ```
+
+## v1.7.3: warrants, signed manifests, attenuation, JIT, state-machine fixes
+
+v1.7.3 adds a core flagship authority layer. **Signed agent warrants**
+(HMAC-SHA256, run- and principal-bound, expiring, scoped `max_actions`,
+action-type/target/actor/delegation/capability bounds, effect limits) are
+verified at `create_run` and enforced on every proposal and execution start.
+**Capability attenuation** creates narrower child warrants; **JIT capability
+requests** let an agent ask for a scoped capability and a trusted approver grant
+or deny it. **Signed execution manifests** produce an offline-verifiable,
+hash-chained record of run policy, warrant, events, and blockers. New CLI:
+`agent-circuit-breaker warrant issue|verify|attenuate` and
+`manifest create|verify`. Six implicit state-machine defects (F1–F6) are fixed:
+terminal runs, known-only reconciliation, structured blockers, latched pipeline
+circuits, atomic `StateManager`, consistent approval revocation. Trajectory
+evaluation is incremental with a bounded per-run cache. No new dependency.
+[Warrants & manifests](docs/WARRANTS_AND_MANIFESTS.md) ·
+[Release notes](docs/releases/v1.7.3.md)
 
 ## v1.7.2: useful operations behind a separate owner
 
